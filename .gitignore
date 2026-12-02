@@ -1,0 +1,37 @@
+# ===== 依赖 =====
+node_modules/
+
+# ===== 构建产物 =====
+dist/
+dist-ssr/
+*.tsbuildinfo
+
+# ===== 环境变量与密钥（务必不要提交）=====
+.env
+.env.*
+!.env.example
+
+# ===== 日志 =====
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ===== 缓存与测试输出 =====
+.vite/
+.cache/
+coverage/
+
+# ===== 大体积本地素材（超出 GitHub 100MB 单文件限制，走网盘/OSS）=====
+video/
+*.mp4
+*.mov
+
+# ===== 系统与编辑器 =====
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

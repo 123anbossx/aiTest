@@ -1,0 +1,26 @@
+{
+  "name": "vue3-skeleton",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "dompurify": "^3.4.18",
+    "marked": "^18.2.1",
+    "vue": "^3.4.38",
+    "vue-router": "^4.6.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.10",
+    "@vitejs/plugin-vue": "^4.6.2",
+    "sass": "1.77.8",
+    "typescript": "^5.4.5",
+    "vite": "^4.5.5",
+    "vue-tsc": "^2.2.12"
+  }
+}
