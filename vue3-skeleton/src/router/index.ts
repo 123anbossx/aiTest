@@ -44,6 +44,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: 'DeepSeek 对话' },
   },
   {
+    path: '/rag/parse',
+    name: 'rag-parse',
+    component: () => import('@/views/rag/docParser.vue'),
+    meta: { title: 'RAG 文档解析' },
+  },
+  {
     path: '/:pathMatch(.*)*',
     redirect: '/',
   },
