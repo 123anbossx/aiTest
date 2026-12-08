@@ -156,22 +156,57 @@
 
       <p v-if="answerError" class="parser__error">{{ answerError }}</p>
 
-      <pre v-if="answer || answering" class="parser__answer-text">{{
-        answer || '正在思考…'
-      }}</pre>
+      <!-- 回答正文：按 [n] 切成片段渲染，引用变成可点按钮 -->
+      <div v-if="answer || answering" class="parser__answer-text">
+        <template v-for="(part, i) in answerParts" :key="i">
+          <button
+            v-if="part.type === 'ref' && part.valid"
+            class="parser__cite"
+            type="button"
+            :title="`查看来源 ${part.ref}`"
+            @click="openSource(part.ref)"
+          >
+            {{ part.text }}
+          </button>
+          <span v-else>{{ part.text }}</span>
+        </template>
+        <span v-if="answering && !answer" class="parser__answer-typing">正在思考…</span>
+      </div>
       <p v-else class="parser__chunk-empty">先检索，再点上面的按钮生成回答</p>
     </article>
 
+    <!-- 引用溯源弹层：Teleport 到 body，避免被父容器的 overflow 裁掉 -->
+    <Teleport to="body">
+      <div v-if="activeSource" class="cite-mask" @click.self="closeSource">
+        <div class="cite-panel" role="dialog" aria-modal="true">
+          <header class="cite-panel__head">
+            <span class="cite-panel__title">
+              来源 {{ activeSource.ref }} · {{ fileName || '当前文档' }}
+            </span>
+            <button class="cite-panel__close" type="button" @click="closeSource">×</button>
+          </header>
+
+          <pre class="cite-panel__text">{{ activeSource.text }}</pre>
+
+          <footer class="cite-panel__foot">
+            片段 #{{ activeSource.chunkIndex }} · 字符
+            {{ activeSource.start }}~{{ activeSource.end }} · 相关度
+            {{ activeSource.score.toFixed(2) }}
+          </footer>
+        </div>
+      </div>
+    </Teleport>
+
     <!--
       TODO 由自己实现：
-        1. 引用溯源：把回答里的 [n] 渲染成可点，点开弹出来源原文
-        2. 导出 JSON（为后端向量化准备）
+        1. 导出 JSON（为后端向量化准备）
+        2. 原文定位：点引用时把「原文预览」滚动到对应区间并高亮
     -->
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.js?url';
 
@@ -455,6 +490,65 @@ const answering = ref(false);
 // 生成阶段的错误（和文件解析的 errorMsg 分开，避免互相覆盖）
 const answerError = ref('');
 
+// ---------------- 引用溯源 ----------------
+
+// 一次回答对应的来源快照。ref 就是回答里的 [n]，从 1 开始
+interface SourceItem {
+  ref: number;
+  chunkIndex: number;
+  text: string;
+  start: number;
+  end: number;
+  score: number;
+}
+
+// 本次回答的来源列表；每次生成回答都重新快照一份
+const sources = ref<SourceItem[]>([]);
+// 当前打开的来源，null 表示弹层关闭
+const activeSource = ref<SourceItem | null>(null);
+
+/**
+ * 把回答正文按 [n] 切成片段。
+ *
+ * split 带捕获组时，匹配到的 [n] 会保留在结果里，所以切出来的数组是
+ * ['普通文字', '[1]', '普通文字', '[2]', ...] 这种交替结构。
+ * 每个片段判断是不是合法引用：编号必须在 sources 范围内，
+ * 否则（模型编出的 [5]）渲染成普通文字，点不了。
+ */
+const answerParts = computed(() => {
+  if (!answer.value) return [];
+  return answer.value.split(/(\[\d+\])/).map((piece) => {
+    const matched = piece.match(/^\[(\d+)\]$/);
+    if (!matched) return { type: 'text' as const, text: piece };
+
+    const refNo = Number(matched[1]);
+    return {
+      type: 'ref' as const,
+      ref: refNo,
+      valid: refNo >= 1 && refNo <= sources.value.length,
+      text: piece,
+    };
+  });
+});
+
+// 点引用：按 ref 取对应来源（ref 从 1 开始，所以下标要减 1）
+function openSource(refNo: number) {
+  const item = sources.value[refNo - 1];
+  if (item) activeSource.value = item;
+}
+
+function closeSource() {
+  activeSource.value = null;
+}
+
+// Esc 关闭弹层
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeSource();
+}
+
+onMounted(() => window.addEventListener('keydown', handleKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
+
 /**
  * 把检索结果拼成 OpenAI 格式的 messages。
  *
@@ -496,6 +590,17 @@ async function askModel() {
   answering.value = true;
   answerError.value = '';
   answer.value = '';
+
+  // 先存来源快照：这次回答只对应「检索当时」的 searchResults。
+  // 不能等回答回来再查，因为用户可能又点了检索，searchResults 已被覆盖
+  sources.value = searchResults.value.map((item, i) => ({
+    ref: i + 1,
+    chunkIndex: item.chunk.chunkIndex,
+    text: item.chunk.text,
+    start: item.chunk.start,
+    end: item.chunk.end,
+    score: item.score,
+  }));
 
   try {
     const res = await fetch('/api/chat', {
@@ -874,6 +979,108 @@ async function readAnswerStream(body: ReadableStream<Uint8Array>) {
     line-height: 1.8;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  &__answer-typing {
+    color: var(--c-sub);
+  }
+
+  // 引用上标：回答里的 [1] 渲染成这个小按钮
+  &__cite {
+    display: inline;
+    margin: 0 1px;
+    padding: 0 4px;
+    border: none;
+    border-radius: 4px;
+    background: #eef2ff;
+    color: #4f46e5;
+    font-family: inherit;
+    font-size: 11.5px;
+    line-height: 1.5;
+    vertical-align: baseline;
+    cursor: pointer;
+
+    &:hover {
+      background: #e0e7ff;
+    }
+  }
+}
+
+// ============================================================
+// 引用溯源弹层
+// Teleport 到 body 后仍然带着本组件的 scoped 属性，所以样式照常生效
+// ============================================================
+.cite-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.cite-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(640px, 100%);
+  max-height: 70vh;
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.28);
+
+  &__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  &__title {
+    color: #0f172a;
+    font-size: 13.5px;
+    font-weight: 600;
+    word-break: break-all;
+  }
+
+  &__close {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #64748b;
+    font-size: 18px;
+    line-height: 1;
+    cursor: pointer;
+
+    &:hover {
+      background: #f1f5f9;
+      color: #0f172a;
+    }
+  }
+
+  &__text {
+    margin: 0;
+    overflow: auto;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #f8fafc;
+    color: #334155;
+    font-size: 13px;
+    line-height: 1.8;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  &__foot {
+    margin: 0;
+    color: #94a3b8;
+    font-size: 11.5px;
   }
 }
 </style>
