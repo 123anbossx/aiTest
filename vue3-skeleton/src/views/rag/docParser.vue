@@ -136,12 +136,36 @@
       <p v-else class="parser__chunk-empty">输入问题后这里会显示检索结果</p>
     </article>
 
+    <!-- 生成回答：把检索到的片段拼成 prompt 交给模型 -->
+    <article class="parser__preview">
+      <h2 class="parser__preview-title">生成回答</h2>
+
+      <div class="parser__answer-actions">
+        <button
+          class="parser__search-btn"
+          type="button"
+          :disabled="answering || !searchResults.length"
+          @click="askModel"
+        >
+          {{ answering ? '生成中…' : '基于资料回答' }}
+        </button>
+        <span class="parser__answer-hint">
+          取上面检索到的 {{ searchResults.length }} 片，拼成 prompt 后调用模型
+        </span>
+      </div>
+
+      <p v-if="answerError" class="parser__error">{{ answerError }}</p>
+
+      <pre v-if="answer || answering" class="parser__answer-text">{{
+        answer || '正在思考…'
+      }}</pre>
+      <p v-else class="parser__chunk-empty">先检索，再点上面的按钮生成回答</p>
+    </article>
+
     <!--
       TODO 由自己实现：
-        1. 分词：中文 2-gram，英文按词，过滤停用词
-        2. 打分：命中数 / 长度归一化，排序取 top-k
-        3. 导出 JSON（为后端向量化准备）
-        4. 拼 prompt 调模型，回答里带引用
+        1. 引用溯源：把回答里的 [n] 渲染成可点，点开弹出来源原文
+        2. 导出 JSON（为后端向量化准备）
     -->
   </section>
 </template>
@@ -418,6 +442,124 @@ function formatSize(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 / 1024).toFixed(2)} MB`;
+}
+
+// ============================================================
+// 生成回答：检索结果 → prompt → 模型 → 流式输出
+// ============================================================
+
+// 模型返回的正文，边收边拼，模板直接渲染它
+const answer = ref('');
+// 是否正在请求中：用来禁用按钮、显示「正在思考」
+const answering = ref(false);
+// 生成阶段的错误（和文件解析的 errorMsg 分开，避免互相覆盖）
+const answerError = ref('');
+
+/**
+ * 把检索结果拼成 OpenAI 格式的 messages。
+ *
+ * 结构：[system 约束] + [user: 资料 + 问题]
+ * - system 负责行为约束，必须写死「只能用资料」，否则模型会拿训练知识瞎编
+ * - user 负责提供材料，资料在前、问题在后（模型对末尾内容注意力更强）
+ * - 资料编号从 1 开始，和 searchResults 的下标一一对应：
+ *   [1] = searchResults[0]，这是后面引用溯源的唯一依据，不能错位
+ */
+function buildMessages() {
+  // 每片前面带编号，片与片之间留空行，避免两段文字粘在一起
+  const context = searchResults.value
+    .map((item, i) => `[${i + 1}] ${item.chunk.text}`)
+    .join('\n\n');
+
+  const system = [
+    '你是一个严格基于资料回答的助手。',
+    '只能使用【资料】中的内容回答问题，资料里没有的信息直接回答「资料中没有提到」，',
+    '不要用常识或推测补充。回答时在句末标注引用的资料编号，例如 [1]。',
+  ].join('');
+
+  const user = `【资料】\n${context}\n\n【问题】\n${question.value.trim()}`;
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+}
+
+/**
+ * 点击「生成回答」的入口。
+ *
+ * 做三件事：拼 messages → 调后端 /api/chat → 交给 readAnswerStream 解析流。
+ * 用 answering 做互斥，避免连点产生并发请求。
+ */
+async function askModel() {
+  if (!searchResults.value.length || answering.value) return;
+
+  answering.value = true;
+  answerError.value = '';
+  answer.value = '';
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: buildMessages(),
+        stream: true,
+        // 基于资料回答属于「抽取+归纳」，温度调低能显著减少发散和瞎编
+        temperature: 0.3,
+        max_tokens: 2048,
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`请求失败 ${res.status}：${await res.text()}`);
+    }
+    if (!res.body) {
+      throw new Error('当前环境不支持流式响应');
+    }
+
+    await readAnswerStream(res.body);
+  } catch (e) {
+    answerError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    answering.value = false;
+  }
+}
+
+/**
+ * 读取 SSE 流，把 delta.content 逐段累加到 answer。
+ *
+ * SSE 帧以空行分隔，但一个帧可能被 TCP 拆成两次到达，
+ * 所以只处理「完整帧」，最后一段留在 buf 里等下一轮拼接。
+ */
+async function readAnswerStream(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+
+    buf += decoder.decode(value, { stream: true });
+    const parts = buf.split('\n\n');
+    buf = parts.pop() ?? '';
+
+    for (const part of parts) {
+      const line = part.trim();
+      if (!line.startsWith('data:')) continue;
+
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      try {
+        const json = JSON.parse(payload);
+        const delta = json.choices?.[0]?.delta?.content;
+        if (delta) answer.value += delta;
+      } catch {
+        // 单帧解析失败不该中断整个回答，跳过继续读下一帧
+      }
+    }
+  }
 }
 </script>
 
@@ -702,6 +844,34 @@ function formatSize(size: number): string {
     color: #334155;
     font-size: 12.5px;
     line-height: 1.7;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  // ---------------------------- 生成回答 ----------------------------
+  &__answer-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  &__answer-hint {
+    color: var(--c-sub);
+    font-size: 12px;
+  }
+
+  &__answer-text {
+    margin: 0;
+    max-height: 420px;
+    overflow: auto;
+    padding: 10px 12px;
+    border: 1px solid #eef2f7;
+    border-radius: 8px;
+    background: #fbfdff;
+    color: #334155;
+    font-size: 13px;
+    line-height: 1.8;
     white-space: pre-wrap;
     word-break: break-word;
   }
