@@ -1,9 +1,16 @@
+<!--
+  文档上传 + 文本提取（骨架）
+  本文件只保留两件事：
+    1. 上传文件（点击 / 拖拽），拿到 File 对象
+    2. 把文件内容读成字符串，存进 rawText（这就是后面切片要用的「码元」序列）
+  切片逻辑、参数面板、预览列表、导出等全部留空，由自己实现。
+-->
 <template>
   <section class="parser">
     <header class="parser__head">
-      <h1 class="parser__title">文档解析 · 切片预览</h1>
+      <h1 class="parser__title">文档上传 · 文本提取</h1>
       <p class="parser__desc">
-        RAG 链路第一步：把文档转成纯文本，再按固定长度切成 chunk。参数变化时切片结果实时重算。
+        RAG 链路第一步：把文档转成纯文本。解析结果存在 rawText 里，后续切片基于它进行。
       </p>
     </header>
 
@@ -21,6 +28,8 @@
       </p>
       <p class="parser__drop-hint">支持 PDF / Markdown / TXT</p>
     </div>
+
+    <!-- 隐藏的原生文件框，只用来承接「选择文件」的结果 -->
     <input
       ref="fileInputRef"
       class="parser__file"
@@ -31,60 +40,109 @@
 
     <p v-if="errorMsg" class="parser__error">{{ errorMsg }}</p>
 
-    <!-- 文件信息 -->
+    <!-- 文件信息：rawText.length 就是提取出来的码元数量 -->
     <p v-if="fileName" class="parser__meta">
       {{ fileName }} · {{ formatSize(fileSize) }}
       <template v-if="pageCount">· {{ pageCount }} 页</template>
       · {{ rawText.length }} 字符
     </p>
 
-    <!-- 切片参数 -->
+    <!-- 切片参数：改完立即重算，不用重新解析文件 -->
     <div class="parser__params">
       <label class="parser__field">
-        <span class="parser__label">切片大小：{{ chunkSize }} 字符</span>
-        <input v-model.number="chunkSize" type="range" min="100" max="1000" step="50" />
+        <span class="parser__label">切片大小（字符）</span>
+        <input v-model.number="chunkSize" type="number" min="50" max="4000" step="50" />
       </label>
 
       <label class="parser__field">
-        <span class="parser__label">重叠：{{ overlap }} 字符</span>
-        <input v-model.number="overlap" type="range" min="0" max="300" step="10" />
+        <span class="parser__label">重叠（字符）</span>
+        <input
+          v-model.number="chunkOverlap"
+          type="number"
+          min="0"
+          :max="chunkSize - 1"
+          step="10"
+        />
       </label>
 
-      <button
-        class="parser__export"
-        type="button"
-        :disabled="!chunks.length"
-        @click="exportChunks"
-      >
-        导出 JSON
-      </button>
+      <span class="parser__count">共 {{ chunks.length }} 片</span>
     </div>
 
-    <!-- 双栏：原文 / 切片 -->
-    <div class="parser__cols">
-      <article class="parser__col">
-        <h2 class="parser__col-title">原文预览</h2>
-        <pre class="parser__text">{{ rawText || '（还没有内容）' }}</pre>
-      </article>
+    <p v-if="paramError" class="parser__error">{{ paramError }}</p>
 
-      <article class="parser__col">
-        <h2 class="parser__col-title">
-          切片预览
-          <span class="parser__count">{{ chunks.length }} 片</span>
-        </h2>
-        <ol class="parser__chunks">
-          <li v-for="item in chunks" :key="item.index" class="parser__chunk">
-            <p class="parser__chunk-head">
-              #{{ item.index }} · 起始 {{ item.start }} · {{ item.text.length }} 字符
-            </p>
-            <pre class="parser__chunk-text">{{ item.text }}</pre>
-          </li>
-          <li v-if="!chunks.length" class="parser__chunk parser__chunk--empty">
-            选择文件后这里会显示切片结果
-          </li>
-        </ol>
-      </article>
-    </div>
+    <!-- 原文预览：确认提取质量，切片前先看这里对不对 -->
+    <article class="parser__preview">
+      <h2 class="parser__preview-title">原文预览</h2>
+      <pre class="parser__text">{{ rawText || '（还没有内容）' }}</pre>
+    </article>
+
+    <!-- 切片列表 -->
+    <article class="parser__preview">
+      <h2 class="parser__preview-title">切片列表</h2>
+      <div class="parser__chunks">
+        <div v-for="item in chunks" :key="item.chunkIndex" class="parser__chunk">
+          <p class="parser__chunk-head">
+            #{{ item.chunkIndex }} · {{ item.start }} ~ {{ item.end }} ·
+            {{ item.text.length }} 字符
+          </p>
+          <pre class="parser__chunk-text">{{ item.text }}</pre>
+        </div>
+        <p v-if="!chunks.length" class="parser__chunk-empty">
+          {{ rawText ? '当前参数下没有产出切片' : '选择文件后这里会显示切片结果' }}
+        </p>
+      </div>
+    </article>
+
+    <!-- 检索测试：输入问题，去 chunks 里找最相关的几片 -->
+    <article class="parser__preview">
+      <h2 class="parser__preview-title">检索测试</h2>
+
+      <div class="parser__search">
+        <input
+          v-model="question"
+          class="parser__search-input"
+          type="text"
+          placeholder="输入一个问题，回车或点检索"
+          @keydown.enter="runSearch"
+        />
+        <button
+          class="parser__search-btn"
+          type="button"
+          :disabled="!question.trim() || !chunks.length"
+          @click="runSearch"
+        >
+          检索
+        </button>
+      </div>
+
+      <!-- 检索结果：按相关度降序 -->
+      <div v-if="searchResults.length" class="parser__results">
+        <div
+          v-for="(item, i) in searchResults"
+          :key="item.chunk.chunkIndex"
+          class="parser__result"
+        >
+          <p class="parser__result-head">
+            <span class="parser__result-rank">#{{ i + 1 }}</span>
+            <span>相关度 {{ item.score.toFixed(2) }}</span>
+            <span>片段 {{ item.chunk.chunkIndex }}</span>
+            <span class="parser__result-terms">命中：{{ item.matchedTerms.join('、') }}</span>
+          </p>
+          <pre class="parser__result-text">{{ item.chunk.text }}</pre>
+        </div>
+      </div>
+
+      <p v-else-if="searched" class="parser__chunk-empty">没有找到相关内容</p>
+      <p v-else class="parser__chunk-empty">输入问题后这里会显示检索结果</p>
+    </article>
+
+    <!--
+      TODO 由自己实现：
+        1. 分词：中文 2-gram，英文按词，过滤停用词
+        2. 打分：命中数 / 长度归一化，排序取 top-k
+        3. 导出 JSON（为后端向量化准备）
+        4. 拼 prompt 调模型，回答里带引用
+    -->
   </section>
 </template>
 
@@ -98,50 +156,153 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 type Status = 'idle' | 'reading' | 'done' | 'error';
 
+// 一个切片（chunk）的数据结构
 interface ChunkItem {
-  index: number;
+  // 这片在「文档内」的序号，从 1 开始。
+  // 注意它和回答里的引用编号 [1][2] 不是一回事：
+  // 引用编号是「本次回答的第几个引用」，每次提问从 1 重新数。
+  chunkIndex: number;
+  // 在 rawText 中的起始偏移（含）
   start: number;
+  // 在 rawText 中的结束偏移（不含），后面溯源高亮原文要用
+  end: number;
+  // 切片正文
   text: string;
 }
 
+// ---------------- 文件元信息 ----------------
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const fileName = ref('');
-const fileSize = ref(0);
+const fileSize = ref(0); // 字节数
 const pageCount = ref(0);
-const rawText = ref('');
 const status = ref<Status>('idle');
 const errorMsg = ref('');
 const dragging = ref(false);
 
-// 中文没有空格，只能按字符数切；重叠用来避免一句话被劈成两半、两边都读不通
+// ---------------- 提取结果 ----------------
+// 文档的纯文本。rawText.value.length 是 UTF-16 码元数量，
+// 中文常用字 1 个码元、emoji 和生僻字 2 个码元，注意别和字节数、汉字数混为一谈。
+const rawText = ref('');
+
+// ---------------- 切片参数 ----------------
+// 单位是「码元」，不是字节。中文常用字 1 个码元，emoji 和生僻字 2 个
 const chunkSize = ref(300);
-const overlap = ref(60);
+const chunkOverlap = ref(60);
 
 const reading = computed(() => status.value === 'reading');
 
-// 参数实时生效：改滑块就能看到切片结果跟着变，不用重新解析文件
-const chunks = computed<ChunkItem[]>(() => {
-  const text = rawText.value;
-  const size = chunkSize.value;
-  const step = Math.max(1, size - overlap.value);
-  if (!text) return [];
-
-  const list: ChunkItem[] = [];
-  for (let start = 0; start < text.length; start += step) {
-    const piece = text.slice(start, start + size);
-    if (!piece.trim()) continue;
-    list.push({ index: list.length + 1, start, text: piece });
-    // 已经切到末尾就不必再滑了，否则最后会多出一串重复的短尾巴
-    if (start + size >= text.length) break;
-  }
-  return list;
+// 参数非法时先拦住：重叠不小于大小时步长会变成 0，切片循环永远不前进
+const paramError = computed(() => {
+  const size = Number(chunkSize.value);
+  const overlap = Number(chunkOverlap.value);
+  if (!Number.isFinite(size) || size <= 0) return '切片大小必须是大于 0 的数字';
+  if (!Number.isFinite(overlap) || overlap < 0) return '重叠必须是不小于 0 的数字';
+  if (overlap >= size) return '重叠必须小于切片大小，否则步长为 0 会死循环';
+  return '';
 });
 
+// 切片结果：rawText 或任一参数变化都会重算，不需要手动调用
+const chunks = computed<ChunkItem[]>(() => {
+  if (!rawText.value || paramError.value) return [];
+  return splitIntoChunks(rawText.value, Number(chunkSize.value), Number(chunkOverlap.value));
+});
+
+// ---------------- 检索 ----------------
+// 检索结果：chunk 本体 + 得分 + 命中的词（命中的词用来做高亮和调试）
+interface SearchResult {
+  chunk: ChunkItem;
+  score: number;
+  matchedTerms: string[];
+}
+
+const question = ref('');
+const searchResults = ref<SearchResult[]>([]);
+// 是否已经检索过：用来区分「还没搜」和「搜了但没命中」
+const searched = ref(false);
+// 最多返回几片
+const TOP_K = 5;
+
+function runSearch() {
+  if (!question.value.trim() || !chunks.value.length) return;
+
+  const terms = tokenize(question.value);
+  console.log(terms, 'terms');
+  searched.value = true;
+
+  if (!terms.length) {
+    searchResults.value = [];
+    return;
+  }
+
+  scoreFun(terms);
+}
+
+// 给所有切片打分：先数词频，再按长度归一化，最后排序取前 TOP_K
+function scoreFun(terms: string[]) {
+  // tokenize 出口已经去过重，这里只统一转小写
+  const normalizedTerms = terms.map((term) => term.toLowerCase());
+  const results: SearchResult[] = [];
+
+  for (const chunk of chunks.value) {
+    const text = chunk.text.toLowerCase();
+    let hits = 0;
+    const matchedTerms: string[] = [];
+
+    for (const term of normalizedTerms) {
+      if (!term) continue;
+      // split 之后长度减 1 就是出现次数；term 是空串时会拆成单字符，所以上面先挡掉
+      const count = text.split(term).length - 1;
+      if (count > 0) {
+        hits += count;
+        matchedTerms.push(term);
+      }
+    }
+
+    // 一个词都没命中：直接丢掉，不参与排序
+    if (hits === 0) continue;
+
+    // 长度归一化：不除的话长片天然占优，短而精准的片会被埋掉
+    results.push({
+      chunk,
+      score: hits / Math.sqrt(chunk.text.length || 1),
+      matchedTerms,
+    });
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  searchResults.value = results.slice(0, TOP_K);
+}
+
+// 分词函数
+function tokenize(text: string) {
+  // 第一步：按中英文标点 + 空白切成连续片段。
+  // 用 + 让连续标点（如「！！？」）当成一个分隔符，避免切出一堆空串。
+  // filter(Boolean) 去掉首尾产生的空串（等价于 filter(w => w.trim())，更短）
+  let resultTexts = []
+  let segments = text
+    .split(/[，。！？；：、,.!?;:'"“”‘’（）()【】\[\]《》<>—…\s]+/)
+    .filter(Boolean);
+    // segments =Array.from(new Set(segments))
+   for(let textItem of segments){
+       for(let i=1;i<textItem.length;i++){
+           if(textItem.length<=2){
+               resultTexts.push(textItem)
+           }else{
+            let textComp = textItem[i-1]+textItem[i]
+            resultTexts.push(textComp)
+           }
+
+       }
+   }
+  return  Array.from(new Set(resultTexts))
+}
+// 打开系统文件选择框。文件选择必须由用户手势触发，所以不能直接弹，只能代理到隐藏的 input
 function openPicker() {
   if (reading.value) return;
   fileInputRef.value?.click();
 }
 
+// 点击选择的回调：FileList 只取第一个文件
 async function onPick(event: Event) {
   const input = event.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -150,13 +311,33 @@ async function onPick(event: Event) {
   if (file) await handleFile(file);
 }
 
+// 拖拽释放的回调：和点击选择走同一个入口
 async function onDrop(event: DragEvent) {
   dragging.value = false;
   if (reading.value) return;
   const file = event.dataTransfer?.files?.[0];
   if (file) await handleFile(file);
 }
+// 切片：把纯文本按固定长度 + 重叠切成 chunk 列表
+function splitIntoChunks(rawText: string, size: number, overlap: number): ChunkItem[] {
+  const chunks: ChunkItem[] = [];
+  // 独立计数器：每产出一片才 +1，保证序号连续、不重复
+  let chunkIndex = 0;
 
+  for (let i = 0; i < rawText.length; i += size - overlap) {
+    const start = i;
+    const end = Math.min(i + size, rawText.length);
+    chunkIndex += 1;
+    chunks.push({
+      chunkIndex,
+      start,
+      end,
+      text: rawText.slice(start, end),
+    });
+  }
+  return chunks;
+}
+// 统一入口：按文件类型分发到不同的解析方式，结果写进 rawText
 async function handleFile(file: File) {
   status.value = 'reading';
   errorMsg.value = '';
@@ -164,13 +345,16 @@ async function handleFile(file: File) {
   pageCount.value = 0;
   fileName.value = file.name;
   fileSize.value = file.size;
+  console.log(file, 'file');
 
   try {
     if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
       const result = await parsePdf(file);
+      console.log(result, 'result');
       rawText.value = result.text;
-      pageCount.value = result.pages;
+      pageCount.value = result.pageCount;
     } else if (/\.(md|markdown|txt)$/i.test(file.name)) {
+      // 纯文本类直接读成字符串
       rawText.value = await file.text();
     } else {
       throw new Error('只支持 PDF / Markdown / TXT 文件');
@@ -182,10 +366,12 @@ async function handleFile(file: File) {
   }
 }
 
-async function parsePdf(file: File): Promise<{ text: string; pages: number }> {
+// PDF 解析：逐页取文本片段，按坐标拼回可读文本
+async function parsePdf(file: File): Promise<{ text: string; pageCount: number }> {
+  // getDocument 要的是二进制，所以 File → ArrayBuffer → Uint8Array
   const data = new Uint8Array(await file.arrayBuffer());
   const pdf = await pdfjsLib.getDocument({ data }).promise;
-  const pages: string[] = [];
+  const pageTexts: string[] = [];
 
   for (let pageNo = 1; pageNo <= pdf.numPages; pageNo += 1) {
     const page = await pdf.getPage(pageNo);
@@ -220,34 +406,18 @@ async function parsePdf(file: File): Promise<{ text: string; pages: number }> {
       }
     }
 
-    pages.push(line);
+    pageTexts.push(line);
   }
 
-  return { text: pages.join('\n\n'), pages: pdf.numPages };
+  // 页与页之间补空行，保证跨页的段落不会被粘成一行
+  return { text: pageTexts.join('\n\n'), pageCount: pdf.numPages };
 }
 
+// 字节数转成人看得懂的单位
 function formatSize(size: number): string {
   if (size < 1024) return `${size} B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / 1024 / 1024).toFixed(2)} MB`;
-}
-
-// 第 5 周的验收点：能把这批 chunk 导出去，交给后端做向量化
-function exportChunks() {
-  const payload = {
-    fileName: fileName.value,
-    chunkSize: chunkSize.value,
-    overlap: overlap.value,
-    total: chunks.value.length,
-    chunks: chunks.value,
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${fileName.value.replace(/\.[^.]+$/, '') || 'document'}-chunks.json`;
-  link.click();
-  URL.revokeObjectURL(url);
 }
 </script>
 
@@ -333,11 +503,39 @@ function exportChunks() {
     word-break: break-all;
   }
 
+  &__preview {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border: 1px solid var(--c-border);
+    border-radius: 10px;
+    background: #fff;
+  }
+
+  &__preview-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  &__text {
+    margin: 0;
+    max-height: 460px;
+    overflow: auto;
+    color: #334155;
+    font-size: 12.5px;
+    line-height: 1.75;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  // ---------------------------- 切片参数 ----------------------------
   &__params {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
-    gap: 18px;
+    gap: 16px;
     padding: 12px 14px;
     border: 1px solid var(--c-border);
     border-radius: 10px;
@@ -348,7 +546,21 @@ function exportChunks() {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    min-width: 180px;
+
+    input {
+      width: 120px;
+      height: 30px;
+      padding: 0 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 13px;
+
+      &:focus {
+        border-color: var(--c-primary);
+        outline: none;
+      }
+    }
   }
 
   &__label {
@@ -356,10 +568,82 @@ function exportChunks() {
     font-size: 12.5px;
   }
 
-  &__export {
+  &__count {
     margin-left: auto;
-    height: 30px;
-    padding: 0 14px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: #eef2ff;
+    color: #4f46e5;
+    font-size: 12px;
+  }
+
+  // ---------------------------- 切片列表 ----------------------------
+  &__chunks {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 460px;
+    overflow: auto;
+  }
+
+  &__chunk {
+    padding: 8px 10px;
+    border: 1px solid #eef2f7;
+    border-radius: 8px;
+    background: #fbfdff;
+  }
+
+  &__chunk-head {
+    margin: 0 0 5px;
+    color: #64748b;
+    font-size: 11.5px;
+  }
+
+  &__chunk-text {
+    margin: 0;
+    color: #334155;
+    font-size: 12.5px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  &__chunk-empty {
+    margin: 0;
+    padding: 18px 0;
+    border: 1px dashed var(--c-border);
+    border-radius: 8px;
+    color: var(--c-sub);
+    font-size: 12.5px;
+    text-align: center;
+  }
+
+  // ---------------------------- 检索 ----------------------------
+  &__search {
+    display: flex;
+    gap: 8px;
+  }
+
+  &__search-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 13px;
+
+    &:focus {
+      border-color: var(--c-primary);
+      outline: none;
+    }
+  }
+
+  &__search-btn {
+    flex: none;
+    height: 32px;
+    padding: 0 16px;
     border: 1px solid var(--c-primary);
     border-radius: 8px;
     background: var(--c-primary);
@@ -376,88 +660,44 @@ function exportChunks() {
     }
   }
 
-  &__cols {
+  &__results {
     display: flex;
-    gap: 12px;
-
-    @media (max-width: 760px) {
-      flex-direction: column;
-    }
-  }
-
-  &__col {
-    display: flex;
-    flex: 1;
     flex-direction: column;
     gap: 8px;
-    min-width: 0;
-    padding: 12px 14px;
-    border: 1px solid var(--c-border);
-    border-radius: 10px;
-    background: #fff;
+    max-height: 460px;
+    overflow: auto;
   }
 
-  &__col-title {
+  &__result {
+    padding: 8px 10px;
+    border: 1px solid #e0e7ff;
+    border-radius: 8px;
+    background: #f8faff;
+  }
+
+  &__result-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  &__count {
-    padding: 1px 8px;
-    border-radius: 999px;
-    background: #eef2ff;
-    color: #4f46e5;
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-
-  &__text {
-    margin: 0;
-    max-height: 420px;
-    overflow: auto;
-    color: #334155;
-    font-size: 12.5px;
-    line-height: 1.75;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  &__chunks {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin: 0;
-    padding: 0;
-    max-height: 420px;
-    overflow: auto;
-    list-style: none;
-  }
-
-  &__chunk {
-    padding: 8px 10px;
-    border: 1px solid #eef2f7;
-    border-radius: 8px;
-    background: #fbfdff;
-
-    &--empty {
-      border-style: dashed;
-      color: var(--c-sub);
-      font-size: 12.5px;
-      text-align: center;
-    }
-  }
-
-  &__chunk-head {
-    margin: 0 0 5px;
+    margin: 0 0 6px;
     color: #64748b;
     font-size: 11.5px;
   }
 
-  &__chunk-text {
+  &__result-rank {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #4f46e5;
+    color: #fff;
+    font-size: 11px;
+  }
+
+  &__result-terms {
+    color: #b45309;
+  }
+
+  &__result-text {
     margin: 0;
     color: #334155;
     font-size: 12.5px;
