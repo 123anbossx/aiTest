@@ -194,7 +194,7 @@ const urlSimulate = new URLSearchParams(location.search).get('simulate');
 // 非法值不能直接塞给下拉框，否则会渲染成空白，所以先校验再回落到默认值
 const simulateMode = ref(SIMULATE_MODES.includes(urlSimulate) ? urlSimulate : 'mid-error');
 const debugError = ref(SIMULATE_MODES.includes(urlSimulate));
-
+const globalTools = ref([])
 let rafId = null;
 const input = ref('');
 const loading = ref(false);
@@ -465,6 +465,7 @@ async function getDeepSeek(event) {
         top_p: 0.9,
         presence_penalty: 0.6,
         frequency_penalty: 0.4,
+        tools:globalTools.value
       }),
     });
 
