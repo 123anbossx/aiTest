@@ -517,6 +517,7 @@ const activeSource = ref<SourceItem | null>(null);
  */
 const answerParts = computed(() => {
   if (!answer.value) return [];
+  console.log(answer.value, 'answer.value');
   return answer.value.split(/(\[\d+\])/).map((piece) => {
     const matched = piece.match(/^\[(\d+)\]$/);
     if (!matched) return { type: 'text' as const, text: piece };
