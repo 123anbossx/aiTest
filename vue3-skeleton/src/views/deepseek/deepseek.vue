@@ -170,6 +170,7 @@ import { nextTick, onBeforeUnmount, ref } from 'vue';
 import MarkdownRenderer from './MarkdownRenderer.vue';
 import ImagePreview from '@/components/ImagePreview.vue';
 import FilePreview from '@/components/FilePreview.vue';
+import {toolHandlers,toolSchema} from './fun.js'
 
 /**
  * OpenAI 兼容接口的 role 枚举（DeepSeek / OpenAI 通用）
@@ -194,13 +195,14 @@ const urlSimulate = new URLSearchParams(location.search).get('simulate');
 // 非法值不能直接塞给下拉框，否则会渲染成空白，所以先校验再回落到默认值
 const simulateMode = ref(SIMULATE_MODES.includes(urlSimulate) ? urlSimulate : 'mid-error');
 const debugError = ref(SIMULATE_MODES.includes(urlSimulate));
-const globalTools = ref([])
+const globalTools = ref(toolSchema)
 let rafId = null;
 const input = ref('');
 const loading = ref(false);
 const reasoning = ref('');
 const reply = ref('');
 let total_tokens = ref(0);
+let toolsResult = ref(new Map())
 // 对话消息列表，仅用于界面展示，不影响请求与解析流程
 // 单条结构：{ role, content, text, files, reasoning, pending, stopped }
 // role 同时承担两件事：传给接口的说话人标识、决定气泡在左侧还是右侧
@@ -354,7 +356,6 @@ async function readStream(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buf = '';
-
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
@@ -373,7 +374,6 @@ async function readStream(res) {
       if (!payload) continue;
       if (payload === '[DONE]') return;
       const payloadJson = JSON.parse(payload)
-      console.log('payloadJson', payloadJson);
       const choice = payloadJson.choices?.[0];
      const usage = payloadJson.usage;
       const delta = choice?.delta;
@@ -382,6 +382,10 @@ async function readStream(res) {
       }
       if (delta?.content) {
         reply.value += delta.content;
+      }
+      if(delta.tool_calls){
+         // 解析调用工具
+         dealToolCalls(delta.tool_calls)
       }
       if (usage) {
         total_tokens.value = usage.total_tokens;
@@ -398,6 +402,105 @@ async function readStream(res) {
   // 正常结束时返回空字符串，无副作用；流被中途打断时能避免尾部字符静默丢失
   buf += decoder.decode();
 }
+// 解析工具连
+function dealToolCalls(toolCalls) {
+    let toolResultmap = toolsResult.value
+    // console.log('toolCalls',toolCalls)
+    for (const toolCall of toolCalls) {
+           let toolItem = toolResultmap.get(toolCall.index)
+           if(toolItem){
+                if(!toolItem.name && toolCall.function?.name){
+                    toolItem.name = toolCall.function.name
+                }
+                toolItem.arguments = toolItem.arguments + (toolCall.function?.arguments ?? '')
+           }else{
+             let toolItem = {
+                name:toolCall.function?.name??'',
+                arguments:toolCall.function?.arguments??'',
+                id:toolCall.id??'', 
+             }
+             toolResultmap.set(toolCall.index,toolItem)
+           }
+          //  toolItem.result = toolCall.result
+          //  toolItem.status = toolCall.status
+    }
+
+}
+
+// 发送一次请求并读流。
+// toolChoice 控制模型是否必须调用工具：'required' 强制调用（调试用），'auto' 由模型自己判断
+async function sendChat(history, toolChoice) {
+  const res = await fetch('/api/chat', {
+    method: 'POST',
+    signal: controller.signal,
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      messages: history,
+      stream: true,
+      ...(debugError.value ? { simulate: simulateMode.value } : {}),
+      stream_options: { include_usage: true },
+      max_tokens: 8192,
+      temperature: 0.7,
+      top_p: 0.9,
+      presence_penalty: 0.6,
+      frequency_penalty: 0.4,
+      tools: globalTools.value,
+      tool_choice: toolChoice,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`[请求失败 ${res.status}]\n${await res.text()}`);
+  }
+
+  await readStream(res);
+}
+
+// 执行本轮收集到的工具调用，返回要追加到消息历史里的内容：
+// 一条 assistant(tool_calls) + 每个调用各一条 tool 结果消息
+function runToolCalls() {
+  const calls = [];
+  const toolMessages = [];
+
+  for (const item of toolsResult.value.values()) {
+    // 回传给模型的 tool_calls 必须保持协议格式，arguments 用原始字符串，不要传 parse 后的对象
+    calls.push({
+      id: item.id,
+      type: 'function',
+      function: { name: item.name, arguments: item.arguments },
+    });
+
+    let result;
+    try {
+      const args = JSON.parse(item.arguments || '{}');
+      const handler = toolHandlers[item.name];
+      if (!handler) throw new Error(`没有名为 ${item.name} 的工具`);
+
+      // 按 schema 里声明的参数顺序取值再展开，不依赖 JSON 的 key 顺序
+      const schema = toolSchema.find((t) => t.function.name === item.name);
+      const keys = schema
+        ? Object.keys(schema.function.parameters.properties)
+        : Object.keys(args);
+      result = String(handler(...keys.map((k) => args[k])));
+    } catch (e) {
+      // 工具失败不中断流程，把错误作为结果回传给模型，让它自己决定怎么回答
+      result = `工具执行失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+
+    toolMessages.push({
+      role: 'tool',
+      tool_call_id: item.id,
+      content: result,
+    });
+  }
+
+  return [
+    { role: 'assistant', content: '', tool_calls: calls },
+    ...toolMessages,
+  ];
+}
 
 async function getDeepSeek(event) {
   // 输入法组合中按 Enter 是选词，不是发送
@@ -407,6 +510,9 @@ async function getDeepSeek(event) {
   if (!contentText || loading.value) return;
 
   controller = new AbortController();
+  // 每轮新请求前清空上一轮的工具调用收集结果：
+  // 否则旧数据会残留，index 相同时还会把新碎片拼到旧参数后面
+  toolsResult.value = new Map();
   const content = await buildContent(contentText);
 
   // 先把本轮提问与占位的助手消息入列，再清空输入框
@@ -447,34 +553,16 @@ async function getDeepSeek(event) {
     .map((msg) => ({ role: msg.role, content: msg.content }));
 
   try {
-    const res = await fetch('/api/chat', {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        messages: history,
-        stream: true,
-        ...(debugError.value ? { simulate: simulateMode.value } : {}),
-        stream_options: {include_usage: true },
-        // 思考过程也算进这个配额：1024 会被思维链吃光，导致 finish_reason=length、正文为空
-        // DeepSeek reasoner 上限 8192
-        max_tokens: 8192,
-        temperature: 0.7,
-        top_p: 0.9,
-        presence_penalty: 0.6,
-        frequency_penalty: 0.4,
-        tools:globalTools.value
-      }),
-    });
+    // 第一轮：带工具发起请求。调试时想强制触发工具调用，可以把 'auto' 临时改成 'required'
+    await sendChat(history, 'auto');
 
-    if (!res.ok) {
-      reply.value = `[请求失败 ${res.status}]\n${await res.text()}`;
-      return;
+    // 模型请求了工具：执行 → 把结果回传给模型 → 再请求一次拿最终回答
+    if (toolsResult.value.size > 0) {
+      const toolMessages = runToolCalls();
+      // 第二轮必须用 auto：如果还用 required，模型会被迫继续调工具，陷入死循环
+      await sendChat([...history, ...toolMessages], 'auto');
+      console.log('toolsResult',toolsResult.value.get(0))
     }
-
-    await readStream(res);
   } catch (e) {
     // 用户主动停止不算错误：保留已经流出来的内容，只在气泡末尾打个标记
     if (e.name === 'AbortError') {
