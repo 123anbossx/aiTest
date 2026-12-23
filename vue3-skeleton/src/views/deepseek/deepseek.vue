@@ -384,6 +384,7 @@ async function readStream(res) {
         reply.value += delta.content;
       }
       if(delta.tool_calls){
+        console.log('delta.tool_calls',delta.tool_calls)
          // 解析调用工具
          dealToolCalls(delta.tool_calls)
       }
@@ -553,15 +554,29 @@ async function getDeepSeek(event) {
     .map((msg) => ({ role: msg.role, content: msg.content }));
 
   try {
-    // 第一轮：带工具发起请求。调试时想强制触发工具调用，可以把 'auto' 临时改成 'required'
-    await sendChat(history, 'auto');
+    // Agent 循环：发请求 → 模型可能返回工具调用 → 执行并回传 → 再请求，
+    // 直到模型不再调用工具（或达到最大轮数）为止
+    const MAX_ROUNDS = 5;
+    let round = 0;
+    // 每轮都会往里追加 assistant(tool_calls) 和 tool 消息，不能在原 history 上直接改
+    let currentHistory = history;
 
-    // 模型请求了工具：执行 → 把结果回传给模型 → 再请求一次拿最终回答
-    if (toolsResult.value.size > 0) {
+    while (round < MAX_ROUNDS) {
+      round += 1;
+
+      // 每轮开始前清空：否则上一轮的工具调用会残留，
+      // 下一轮模型不再调工具时 size 仍大于 0，循环停不下来
+      toolsResult.value = new Map();
+
+      // 第一轮用 auto 让模型自己判断是否调工具；
+      // 调试想强制触发工具调用，可临时把 'auto' 改成 'required'
+      await sendChat(currentHistory, 'auto');
+
+      // 流完整读完后再判断：此时 toolsResult 里才是拼完整的工具调用
+      if (toolsResult.value.size === 0) break;
+
       const toolMessages = runToolCalls();
-      // 第二轮必须用 auto：如果还用 required，模型会被迫继续调工具，陷入死循环
-      await sendChat([...history, ...toolMessages], 'auto');
-      console.log('toolsResult',toolsResult.value.get(0))
+      currentHistory = [...currentHistory, ...toolMessages];
     }
   } catch (e) {
     // 用户主动停止不算错误：保留已经流出来的内容，只在气泡末尾打个标记
