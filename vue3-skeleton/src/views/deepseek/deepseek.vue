@@ -34,12 +34,12 @@
 
     <!-- 消息区 -->
     <div ref="scrollRef" class="deepseek__chat">
-      <p v-if="!messages.length" class="deepseek__empty">
+      <p v-if="!visibleMessages.length" class="deepseek__empty">
         开始你的第一次提问吧
       </p>
 
       <article
-        v-for="(msg, index) in messages"
+        v-for="(msg, index) in visibleMessages"
         :key="index"
         class="message"
         :class="`message--${msg.role}`"
@@ -166,7 +166,7 @@
 </template>
 
 <script setup>
-import { nextTick, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import MarkdownRenderer from './MarkdownRenderer.vue';
 import ImagePreview from '@/components/ImagePreview.vue';
 import FilePreview from '@/components/FilePreview.vue';
@@ -195,23 +195,48 @@ const urlSimulate = new URLSearchParams(location.search).get('simulate');
 // 非法值不能直接塞给下拉框，否则会渲染成空白，所以先校验再回落到默认值
 const simulateMode = ref(SIMULATE_MODES.includes(urlSimulate) ? urlSimulate : 'mid-error');
 const debugError = ref(SIMULATE_MODES.includes(urlSimulate));
-const globalTools = ref(toolSchema)
+// 当前启用的工具清单，原样传给接口的 tools 字段；模型靠它决定能调用哪些工具
+const globalTools = ref(toolSchema);
+// requestAnimationFrame 的句柄，null 表示渲染循环还没跑
 let rafId = null;
+// 输入框内容（v-model）
 const input = ref('');
+// 是否正在请求中：用来禁用发送按钮、避免同一时间发两次
 const loading = ref(false);
+// 思考过程文本：流式累加，每帧由 syncToLastMessage 同步到消息的 reasoning 字段
 const reasoning = ref('');
+// 回答正文：流式累加，每帧由 syncToLastMessage 同步到消息的 content / text
 const reply = ref('');
+// 最近一次请求的 token 合计（来自流里的 usage）
 let total_tokens = ref(0);
-let toolsResult = ref(new Map())
-// 对话消息列表，仅用于界面展示，不影响请求与解析流程
-// 单条结构：{ role, content, text, files, reasoning, pending, stopped }
+// 本轮工具调用的拼装结果：index → { id, name, arguments }
+// 流式下 tool_calls 按 index 分组、arguments 分片累加，拼完整后由 runToolCalls 执行
+let toolsResult = ref(new Map());
+// 对话消息列表：既是界面渲染的数据源，也是重建请求历史的数据源
+// 单条结构：{ role, content, text, files, reasoning, pending, stopped, usage, tool_calls?, tool_call_id? }
 // role 同时承担两件事：传给接口的说话人标识、决定气泡在左侧还是右侧
 const messages = ref([]);
+
+// 界面上只渲染「用户消息」和「最终回答」：
+// 带 tool_calls 的 assistant 消息和 tool 结果消息只用于回传给模型，不显示
+const visibleMessages = computed(() =>
+  messages.value.filter((msg) => msg.role !== ROLE.TOOL && !msg.tool_calls?.length)
+);
+
+// 找最后一条助手消息。循环里工具消息会插到末尾，不能直接取 messages 最后一项
+function lastAssistant() {
+  for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+    if (messages.value[i].role === ROLE.ASSISTANT) return messages.value[i];
+  }
+  return null;
+}
 // 待发送的附件，按 type 决定用图片缩略图还是文件卡片展示
 const attachments = ref([]);
+// 聊天区滚动容器的 ref，用于自动滚到底部
 const scrollRef = ref(null);
 // 隐藏的原生文件框，只用来承接「选择文件」的结果
 const fileInputRef = ref(null);
+// 本轮请求的 AbortController：用户点「停止」时 abort，同时把 signal 传给 fetch
 let controller = null;
 
 // ---------------------------- 渲染辅助 ----------------------------
@@ -226,13 +251,15 @@ function previewProps(item) {
 // 把流式累加的 reasoning / reply 同步到最后一条助手消息上，
 // 这样解析逻辑继续只维护这两个 ref，展示层通过消息列表渲染
 function syncToLastMessage() {
-  const last = messages.value[messages.value.length - 1];
-  if (!last || last.role !== ROLE.ASSISTANT) return;
+  const last = lastAssistant();
+  if (!last) return;
   last.reasoning = reasoning.value;
   last.content = reply.value;
   // text 是纯文本，专门给 MarkdownRenderer 用（content 可能是多模态数组）
   last.text = reply.value;
 }
+// 启动渲染循环：每帧把流式累加的 reasoning / reply 同步到消息并跟随滚动。
+// 不直接在每个 chunk 里改 messages，是为了避免几十个 chunk 触发几十次渲染
 function startRenderLoop() {
   if (rafId !== null) return;
   const tick = () => {
@@ -242,6 +269,7 @@ function startRenderLoop() {
   };
   rafId = requestAnimationFrame(tick);
 }
+// 停止渲染循环，并把最后一帧的数据 flush 一次，避免最后一块内容丢在原 ref 里
 function stopRenderLoop() {
   if (rafId !== null) {
     cancelAnimationFrame(rafId);
@@ -391,8 +419,8 @@ async function readStream(res) {
       if (usage) {
         total_tokens.value = usage.total_tokens;
         // 挂在消息上而不是只留全局值，这样历史消息也能各自显示用量
-        const lastMsg = messages.value[messages.value.length - 1];
-        if (lastMsg && lastMsg.role === ROLE.ASSISTANT) {
+        const lastMsg = lastAssistant();
+        if (lastMsg) {
           lastMsg.usage = usage;
         }
       }
@@ -547,11 +575,16 @@ async function getDeepSeek(event) {
   // 刚发出消息，强制滚到底，让用户看到自己的提问
   scrollToBottom(true);
   startRenderLoop()
-  // 组装上下文：过滤掉 content 为空的占位消息（本轮刚 push 的助手消息），
-  // 剩下的就是历史对话 + 本轮提问，模型才能接着上文回答
+  // 组装上下文：pending 的占位消息不参与；tool_calls / tool_call_id 要原样带上，
+  // 否则模型看不到上一轮的工具调用记录
   const history = messages.value
-    .filter((msg) => msg.content)
-    .map((msg) => ({ role: msg.role, content: msg.content }));
+    .filter((msg) => !msg.pending)
+    .map((msg) => {
+      const item = { role: msg.role, content: msg.content || '' };
+      if (msg.tool_calls?.length) item.tool_calls = msg.tool_calls;
+      if (msg.tool_call_id) item.tool_call_id = msg.tool_call_id;
+      return item;
+    });
 
   try {
     // Agent 循环：发请求 → 模型可能返回工具调用 → 执行并回传 → 再请求，
@@ -576,13 +609,29 @@ async function getDeepSeek(event) {
       if (toolsResult.value.size === 0) break;
 
       const toolMessages = runToolCalls();
+
+      // 本轮的占位助手消息没有产出最终文本：先移除它，
+      // 换成「assistant(tool_calls) + tool 结果」的记录，再补一条新的占位消息给下一轮用
+      const placeholder = messages.value[messages.value.length - 1];
+      if (placeholder?.pending) messages.value.pop();
+      messages.value.push(...toolMessages);
+      messages.value.push({
+        role: ROLE.ASSISTANT,
+        content: '',
+        text: '',
+        files: [],
+        reasoning: '',
+        pending: true,
+        stopped: false,
+      });
+
       currentHistory = [...currentHistory, ...toolMessages];
     }
   } catch (e) {
     // 用户主动停止不算错误：保留已经流出来的内容，只在气泡末尾打个标记
     if (e.name === 'AbortError') {
-      const last = messages.value[messages.value.length - 1];
-      if (last && last.role === ROLE.ASSISTANT) last.stopped = true;
+      const last = lastAssistant();
+      if (last) last.stopped = true;
     } else {
       console.error('请求异常', e);
       reply.value = `[请求异常] ${e.message}`;
@@ -593,8 +642,8 @@ async function getDeepSeek(event) {
     stopRenderLoop();
     // 无论正常结束、报错还是被中断，都要把本轮打断器释放掉
     controller = null;
-    const last = messages.value[messages.value.length - 1];
-    if (last && last.role === ROLE.ASSISTANT) last.pending = false;
+    const last = lastAssistant();
+    if (last) last.pending = false;
     loading.value = false;
   }
 }
