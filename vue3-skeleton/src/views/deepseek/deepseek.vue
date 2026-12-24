@@ -66,19 +66,27 @@
             />
           </div>
 
-          <!-- 正文气泡 -->
+          <!-- 正文气泡：助手回答用智能界面（IUI 标记）渲染，用户消息保持纯文本 -->
           <div class="message__bubble">
-            <MarkdownRenderer v-if="msg.text" :content="msg.text" />
-            <span v-else-if="msg.pending" class="message__typing">
-              <span>正在思考</span>
-              <span
-                v-for="n in 3"
-                :key="n"
-                class="message__typing-dot"
-                :style="{ animationDelay: `${(n - 1) * 0.2}s` }"
-                >.</span
-              >
-            </span>
+            <template v-if="msg.role === ROLE.ASSISTANT">
+              <IntelligentUI
+                v-if="msg.text"
+                :source="msg.text"
+                :streaming="!!msg.pending"
+                :on-action="handleUiAction"
+              />
+              <span v-else-if="msg.pending" class="message__typing">
+                <span>正在思考</span>
+                <span
+                  v-for="n in 3"
+                  :key="n"
+                  class="message__typing-dot"
+                  :style="{ animationDelay: `${(n - 1) * 0.2}s` }"
+                  >.</span
+                >
+              </span>
+            </template>
+            <template v-else>{{ msg.text }}</template>
           </div>
 
           <p v-if="msg.stopped" class="message__stopped">已停止生成</p>
@@ -167,7 +175,9 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
-import MarkdownRenderer from './MarkdownRenderer.vue';
+import { IntelligentUI } from '@open-intelligent-ui/vue';
+import '@open-intelligent-ui/vue/styles.css';
+import { buildSystemPrompt } from '@open-intelligent-ui/core/prompt';
 import ImagePreview from '@/components/ImagePreview.vue';
 import FilePreview from '@/components/FilePreview.vue';
 import {toolHandlers,toolSchema} from './fun.js'
@@ -188,6 +198,12 @@ const ROLE = {
   // 工具：Function Calling 时工具返回的结果，普通对话用不到
   TOOL: 'tool',
 };
+// 智能界面（Intelligent UI）的系统提示词：教模型用 IUI 标记语言写可交互界面。
+// 长文本只在模块加载时生成一次，每轮请求作为第一条 system 消息带给模型
+const UI_SYSTEM_PROMPT = buildSystemPrompt({
+  instructions:
+    '你是 DeepSeek 助手。始终使用用户所用的语言回答（默认简体中文）。普通回答直接用 Markdown；需要对比、计算、选择或填写时，按上面的 IUI 标记语言输出界面。',
+});
 // 调试开关：打开后让后端返回「半途断掉」的假流，用于验证异常处理
 // 也可以用 URL 指定模式：?simulate=mid-truncate（默认 mid-error）
 const SIMULATE_MODES = ['mid-error', 'mid-truncate'];
@@ -531,18 +547,33 @@ function runToolCalls() {
   ];
 }
 
-async function getDeepSeek(event) {
+// 界面里的 send()（点按钮、拖滑块后提交）回调：
+// 把读者决定和当时的界面状态拼成上下文，作为新一轮用户提问发给模型
+function handleUiAction(action) {
+  if (action?.type !== 'send') return undefined;
+
+  const text = action.text || '';
+  const content = `${text}\n\n<context>${JSON.stringify({
+    data: action.data,
+    state: action.state || {},
+  })}</context>`;
+  getDeepSeek(null, { text, content });
+  return undefined;
+}
+
+async function getDeepSeek(event, uiAction) {
   // 输入法组合中按 Enter 是选词，不是发送
   if (event?.isComposing) return;
 
-  const contentText = input.value.trim();
+  // 界面回调触发时直接使用传入的文本与 content；普通提问读输入框
+  const contentText = uiAction ? uiAction.text : input.value.trim();
   if (!contentText || loading.value) return;
 
   controller = new AbortController();
   // 每轮新请求前清空上一轮的工具调用收集结果：
   // 否则旧数据会残留，index 相同时还会把新碎片拼到旧参数后面
   toolsResult.value = new Map();
-  const content = await buildContent(contentText);
+  const content = uiAction ? uiAction.content : await buildContent(contentText);
 
   // 先把本轮提问与占位的助手消息入列，再清空输入框
   // content 给接口（带附件时是数组），text 给界面渲染，files 用于气泡里回显附件
@@ -565,9 +596,12 @@ async function getDeepSeek(event) {
     stopped: false,
   });
 
-  input.value = '';
-  // 只清空待发送列表；blob URL 不能 revoke，气泡里还要用它显示缩略图
-  attachments.value = [];
+  // 界面回调触发的新一轮没有经过输入框，保留用户正在写的草稿和待发附件
+  if (!uiAction) {
+    input.value = '';
+    // 只清空待发送列表；blob URL 不能 revoke，气泡里还要用它显示缩略图
+    attachments.value = [];
+  }
 
   loading.value = true;
   reasoning.value = '';
@@ -575,16 +609,19 @@ async function getDeepSeek(event) {
   // 刚发出消息，强制滚到底，让用户看到自己的提问
   scrollToBottom(true);
   startRenderLoop()
-  // 组装上下文：pending 的占位消息不参与；tool_calls / tool_call_id 要原样带上，
-  // 否则模型看不到上一轮的工具调用记录
-  const history = messages.value
-    .filter((msg) => !msg.pending)
-    .map((msg) => {
-      const item = { role: msg.role, content: msg.content || '' };
-      if (msg.tool_calls?.length) item.tool_calls = msg.tool_calls;
-      if (msg.tool_call_id) item.tool_call_id = msg.tool_call_id;
-      return item;
-    });
+  // 组装上下文：system 教会模型输出 IUI 标记，pending 的占位消息不参与；
+  // tool_calls / tool_call_id 要原样带上，否则模型看不到上一轮的工具调用记录
+  const history = [
+    { role: ROLE.SYSTEM, content: UI_SYSTEM_PROMPT },
+    ...messages.value
+      .filter((msg) => !msg.pending)
+      .map((msg) => {
+        const item = { role: msg.role, content: msg.content || '' };
+        if (msg.tool_calls?.length) item.tool_calls = msg.tool_calls;
+        if (msg.tool_call_id) item.tool_call_id = msg.tool_call_id;
+        return item;
+      }),
+  ];
 
   try {
     // Agent 循环：发请求 → 模型可能返回工具调用 → 执行并回传 → 再请求，
@@ -914,6 +951,8 @@ onBeforeUnmount(() => {
       border-top-right-radius: 4px;
       background: #0f172a;
       color: #e2e8f0;
+      // 用户气泡是纯文本，要保留手动换行；助手侧交给 IUI 渲染器，不能 pre-wrap
+      white-space: pre-wrap;
     }
 
     .message__files {
@@ -951,7 +990,6 @@ onBeforeUnmount(() => {
     border-radius: 12px;
     font-size: 14px;
     line-height: 1.75;
-    white-space: pre-wrap;
     word-break: break-word;
   }
 

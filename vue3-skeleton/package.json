@@ -10,8 +10,10 @@
     "typecheck": "vue-tsc --noEmit"
   },
   "dependencies": {
-    "dompurify": "^3.4.18",
-    "marked": "^18.2.1",
+    "@open-intelligent-ui/core": "^0.5.0",
+    "@open-intelligent-ui/vue": "^0.5.0",
+    "@ui-sdk/core": "^0.1.0-beta.26",
+    "@ui-sdk/vue": "^0.1.0-beta.26",
     "pdfjs-dist": "^3.11.174",
     "vue": "^3.4.38",
     "vue-router": "^4.6.4"
