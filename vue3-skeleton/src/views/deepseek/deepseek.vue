@@ -5,22 +5,6 @@
       <h1 class="deepseek__title">DeepSeek 流式对话</h1>
 
       <div class="deepseek__toolbar">
-        <!-- 调试开关：开启后请求走后端的模拟异常分支 -->
-        <label
-          class="deepseek__debug"
-          :class="{ 'deepseek__debug--on': debugError }"
-          title="开启后后端不调用真实模型，直接返回一段中途断掉的假流"
-        >
-          <input v-model="debugError" type="checkbox" />
-          <span>模拟异常</span>
-        </label>
-
-        <!-- 只在开启调试时出现：两种异常模式的前端表现完全不同，方便逐个验证 -->
-        <select v-if="debugError" v-model="simulateMode" class="deepseek__mode" :disabled="loading">
-          <option value="mid-error">中途断连</option>
-          <option value="mid-truncate">静默截断</option>
-        </select>
-
         <button
           class="deepseek__clear"
           type="button"
@@ -204,13 +188,6 @@ const UI_SYSTEM_PROMPT = buildSystemPrompt({
   instructions:
     '你是 DeepSeek 助手。始终使用用户所用的语言回答（默认简体中文）。普通回答直接用 Markdown；需要对比、计算、选择或填写时，按上面的 IUI 标记语言输出界面。',
 });
-// 调试开关：打开后让后端返回「半途断掉」的假流，用于验证异常处理
-// 也可以用 URL 指定模式：?simulate=mid-truncate（默认 mid-error）
-const SIMULATE_MODES = ['mid-error', 'mid-truncate'];
-const urlSimulate = new URLSearchParams(location.search).get('simulate');
-// 非法值不能直接塞给下拉框，否则会渲染成空白，所以先校验再回落到默认值
-const simulateMode = ref(SIMULATE_MODES.includes(urlSimulate) ? urlSimulate : 'mid-error');
-const debugError = ref(SIMULATE_MODES.includes(urlSimulate));
 // 当前启用的工具清单，原样传给接口的 tools 字段；模型靠它决定能调用哪些工具
 const globalTools = ref(toolSchema);
 // requestAnimationFrame 的句柄，null 表示渲染循环还没跑
@@ -223,8 +200,6 @@ const loading = ref(false);
 const reasoning = ref('');
 // 回答正文：流式累加，每帧由 syncToLastMessage 同步到消息的 content / text
 const reply = ref('');
-// 最近一次请求的 token 合计（来自流里的 usage）
-let total_tokens = ref(0);
 // 本轮工具调用的拼装结果：index → { id, name, arguments }
 // 流式下 tool_calls 按 index 分组、arguments 分片累加，拼完整后由 runToolCalls 执行
 let toolsResult = ref(new Map());
@@ -428,12 +403,10 @@ async function readStream(res) {
         reply.value += delta.content;
       }
       if(delta.tool_calls){
-        console.log('delta.tool_calls',delta.tool_calls)
          // 解析调用工具
          dealToolCalls(delta.tool_calls)
       }
       if (usage) {
-        total_tokens.value = usage.total_tokens;
         // 挂在消息上而不是只留全局值，这样历史消息也能各自显示用量
         const lastMsg = lastAssistant();
         if (lastMsg) {
@@ -450,7 +423,6 @@ async function readStream(res) {
 // 解析工具连
 function dealToolCalls(toolCalls) {
     let toolResultmap = toolsResult.value
-    // console.log('toolCalls',toolCalls)
     for (const toolCall of toolCalls) {
            let toolItem = toolResultmap.get(toolCall.index)
            if(toolItem){
@@ -484,7 +456,6 @@ async function sendChat(history, toolChoice) {
     body: JSON.stringify({
       messages: history,
       stream: true,
-      ...(debugError.value ? { simulate: simulateMode.value } : {}),
       stream_options: { include_usage: true },
       max_tokens: 8192,
       temperature: 0.7,
@@ -723,50 +694,6 @@ onBeforeUnmount(() => {
     flex: none;
     align-items: center;
     gap: 8px;
-  }
-
-  &__debug {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border: 1px solid #cbd5e1;
-    border-radius: 999px;
-    background: #fff;
-    color: #64748b;
-    font-size: 13px;
-    cursor: pointer;
-    user-select: none;
-
-    input {
-      width: 14px;
-      height: 14px;
-      margin: 0;
-      cursor: pointer;
-    }
-
-    &--on {
-      border-color: #f59e0b;
-      background: #fffbeb;
-      color: #b45309;
-    }
-  }
-
-  &__mode {
-    flex: none;
-    padding: 4px 8px;
-    border: 1px solid #cbd5e1;
-    border-radius: 8px;
-    background: #fff;
-    color: #475569;
-    font-family: inherit;
-    font-size: 13px;
-    cursor: pointer;
-
-    &:disabled {
-      color: #cbd5e1;
-      cursor: not-allowed;
-    }
   }
 
   &__clear {

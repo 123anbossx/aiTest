@@ -27,13 +27,6 @@ interface ChatBody {
   tools?: unknown[];
   /** Function Calling：工具选择策略，如 'auto' / 'none' / 指定某个工具 */
   tool_choice?: unknown;
-  /**
-   * 调试用：不复用上游，直接返回一段假的 SSE，
-   * 用于验证前端对「流式中途异常」的处理
-   * - mid-error：吐几段后直接销毁连接（触发网络层报错）
-   * - mid-truncate：吐几段后正常结束，但不发 [DONE]（触发静默截断）
-   */
-  simulate?: 'mid-error' | 'mid-truncate';
 }
 
 @Controller('chat')
@@ -49,12 +42,6 @@ export class ChatController {
    */
   @Post()
   chat(@Body() body: ChatBody, @Res() res: Response): void {
-    // 调试分支：不看真实 Key，直接跑模拟流
-    if (body?.simulate) {
-      this.mockBrokenStream(body.simulate, res);
-      return;
-    }
-
     const apiKey = process.env.DEEPSEEK_API_KEY;
     if (!apiKey) {
       throw new BadRequestException('服务端未配置 DEEPSEEK_API_KEY，请检查 nestjs-server/.env');
@@ -123,54 +110,5 @@ export class ChatController {
 
     upstream.write(payload);
     upstream.end();
-  }
-
-  /**
-   * 造一条「半途而废」的 SSE：先正常吐 3 段内容，然后按模式制造异常
-   * mid-error    → res.destroy()，客户端 reader.read() 会抛网络错误
-   * mid-truncate → res.end()，客户端收到 done=true，但永远等不到 [DONE]
-   */
-  private mockBrokenStream(
-    mode: 'mid-error' | 'mid-truncate',
-    res: Response,
-  ): void {
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-
-    const chunks = [
-      '这是第一段正常输出的内容，',
-      '这是第二段正常输出的内容，',
-      '这是第三段正常输出的内容，',
-    ];
-    let index = 0;
-
-    const timer = setInterval(() => {
-      if (index < chunks.length) {
-        res.write(
-          `data: ${JSON.stringify({
-            id: 'mock',
-            choices: [{ index: 0, delta: { content: chunks[index] } }],
-          })}\n\n`,
-        );
-        index += 1;
-        return;
-      }
-
-      clearInterval(timer);
-
-      if (mode === 'mid-truncate') {
-        res.end();
-        return;
-      }
-
-      res.destroy();
-    }, 400);
-
-    // 客户端提前断开时别让定时器继续跑
-    res.on('close', () => clearInterval(timer));
   }
 }
