@@ -210,8 +210,11 @@ const messages = ref([]);
 
 // 界面上只渲染「用户消息」和「最终回答」：
 // 带 tool_calls 的 assistant 消息和 tool 结果消息只用于回传给模型，不显示
-const visibleMessages = computed(() =>
-  messages.value.filter((msg) => msg.role !== ROLE.TOOL && !msg.tool_calls?.length)
+const visibleMessages = computed(() =>{
+    console.log(messages.value,'messages.value')
+    return messages.value.filter((msg) => msg.role !== ROLE.TOOL && !msg.tool_calls?.length)
+}
+
 );
 
 // 找最后一条助手消息。循环里工具消息会插到末尾，不能直接取 messages 最后一项
